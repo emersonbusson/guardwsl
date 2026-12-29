@@ -1,8 +1,10 @@
 name: CI
 
 on:
+  workflow_dispatch:
   pull_request:
   push:
+    tags: ['v[1-9]*']
     branches: [main]
 
 permissions:
@@ -31,3 +33,12 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/manual"
           "$RUNNER_TEMP/manual/bin/pip" install 'sphinx==9.1.1'
           "$RUNNER_TEMP/manual/bin/sphinx-build" -C -W -b html Documentation "$RUNNER_TEMP/html"
+
+      - run: bash scripts/release-test.sh
+
+  release:
+    needs: checks
+    if: github.repository == 'emersonbusson/guardwsl' && github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || (github.event_name == 'push' && github.ref_type == 'tag'))
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release-packaging.yml

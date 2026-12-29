@@ -39,7 +39,7 @@ Real command output from a WSL2 demonstration session, replayed with English cap
 
 ## Build and inspect
 
-Use Linux with Rust 1.100.0 and Cargo. From a checkout, build the CLI and inspect the available commands.
+Use Linux with Rust 1.101.0 and Cargo. From a checkout, build the CLI and inspect the available commands.
 
 ```sh
 cargo build --locked
@@ -76,3 +76,15 @@ A running monitor and a failed boot check can appear together. The monitor repor
 ## License
 
 Choose either [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE).
+
+## Public releases
+
+The first planned public software release is `v1.0.2`. The demo video has its own tag.
+Change the version in `Cargo.toml` and update the matching package in `Cargo.lock` for a new release.
+After CI passes on the current tip of `main`, GitHub Actions publishes the
+[Linux amd64 archive and SHA256SUMS](https://github.com/emersonbusson/guardwsl/releases).
+Download both files into an empty directory and run `sha256sum -c SHA256SUMS`
+before extracting the archive. The executable is `guard`.
+
+To retry, run the CI workflow on `main`. An existing release is left intact.
+A pushed version tag must match the source version and the current main commit.
