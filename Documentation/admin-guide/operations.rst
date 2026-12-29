@@ -39,3 +39,17 @@ Decide what to do
 After reviewing a preview, run ``guard clean`` only if all proposed actions
 are acceptable. Execution makes a fresh plan. Compare the final audit with
 a second preview. A growing build can recreate cache files immediately.
+
+Check a maintenance forecast
+============================
+
+Suppose the poll interval is 30 seconds and the pressure cooldown is
+120 seconds. A cleanup just finished at 12:00 UTC. With steady pressure
+and regular polls, the first eligible poll is near 12:02 UTC. At 12:00:30
+the remaining delay is about 90 seconds. An expired routine timer should
+leave that pressure forecast intact.
+
+Compare two status samples with the same monitor PID. Check that
+``last_cycle_at`` advances and compare ``next_maintenance_at`` with the
+new cycle time. Allow for probe time and changing pressure. A forecast
+alone cannot establish that a file was removed. Check the audit outcome.
