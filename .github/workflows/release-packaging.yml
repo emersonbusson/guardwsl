@@ -1,0 +1,38 @@
+name: Release Packaging & Distribution
+
+on:
+  workflow_call:
+
+permissions: {}
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    concurrency:
+      group: public-release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/release.sh candidate
+      - run: rustup toolchain install --no-self-update
+        if: steps.candidate.outputs.tag != ''
+      - run: cargo build --release --locked --bin guard
+        if: steps.candidate.outputs.tag != ''
+      - name: Verify CLI version and package
+        if: steps.candidate.outputs.tag != ''
+        env:
+          RELEASE_TAG: ${{ steps.candidate.outputs.tag }}
+        run: bash scripts/release.sh package "target/release/guard"
+      - name: Recheck main and publish
+        if: steps.candidate.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.candidate.outputs.tag }}
+        run: bash scripts/release.sh publish

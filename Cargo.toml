@@ -1,8 +1,8 @@
 [package]
 name = "guardwsl"
-version = "0.3.0" # x-release-please-version
+version = "1.0.2" # x-release-please-version
 edition = "2024"
-rust-version = "1.100.0"
+rust-version = "1.101.0"
 description = "Host-aware disk pressure protection for WSL2"
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/emersonbusson/guardwsl"
