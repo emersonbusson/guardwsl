@@ -35,6 +35,7 @@ pub const PROCESS_INSPECTION_ERROR_PREFIX: &str = "cannot inspect same-user proc
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CleanupKind {
+    #[serde(rename = "javascript_cache", alias = "java_script_cache")]
     JavaScriptCache,
     RustCache,
     GoCache,
@@ -543,6 +544,19 @@ fn add_global_caches(
         return;
     };
     let age = cache_age_for(config, compress_ages, cache_policy);
+    for cache in &config.cleanup.go_build_caches {
+        if cache != &home.join(".cache/go-build") {
+            push_candidate(
+                config,
+                cache.clone(),
+                CleanupKind::GoCache,
+                None,
+                age,
+                plan,
+                state,
+            );
+        }
+    }
     for (path, kind) in [
         (home.join(".npm/_cacache"), CleanupKind::JavaScriptCache),
         (home.join(".cache/yarn"), CleanupKind::JavaScriptCache),
@@ -861,7 +875,13 @@ fn inspect_candidate_with_cache(
     if path_is_in_use_with_cache(&canonical, repository, kind, process_cache)? {
         bail!("candidate is in use by an active process")
     }
-    let profile = profile_tree(&canonical)?;
+    let profile =
+        if kind == CleanupKind::GoCache && config.cleanup.go_build_caches.contains(&canonical) {
+            validate_go_cache_root(&canonical)?;
+            profile_tree_checked(&canonical, true)?
+        } else {
+            profile_tree(&canonical)?
+        };
     let age = SystemTime::now()
         .duration_since(profile.newest_modified)
         .context("candidate mtime is in the future")?;
@@ -1060,7 +1080,67 @@ struct HardLinkTally {
     sample: PathBuf,
 }
 
+fn validate_go_cache_root(path: &Path) -> Result<()> {
+    for dir in path.ancestors() {
+        let marker = dir.join(".git");
+        match fs::symlink_metadata(&marker) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            // An empty directory in a shared ancestor has no Git metadata.
+            Ok(meta) if meta.is_dir() && fs::read_dir(&marker)?.next().is_none() => continue,
+            _ => bail!("custom Go cache intersects a repository"),
+        }
+    }
+    let readme = path.join("README");
+    const MARKER: &str = "This directory holds cached build artifacts from the Go build system.";
+    if !regular_file(&readme) {
+        bail!("missing Go build marker")
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut text = String::new();
+    options
+        .open(&readme)?
+        .take(4097)
+        .read_to_string(&mut text)?;
+    if text.len() > 4096 || text.lines().next() != Some(MARKER) {
+        bail!("custom Go cache lacks a valid Go build marker")
+    }
+    Ok(())
+}
+
+fn go_cache_entry(relative: &Path, metadata: &fs::Metadata) -> bool {
+    let hex = |s: &str, n| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let Some(name) = relative.to_str() else {
+        return false;
+    };
+    if metadata.is_dir() {
+        return name.is_empty() || hex(name, 2);
+    }
+    if !metadata.is_file() {
+        return false;
+    }
+    if matches!(name, "README" | "trim.txt") {
+        return true;
+    }
+    let Some((bucket, file)) = name.split_once('/') else {
+        return false;
+    };
+    let Some((digest, suffix)) = file.split_once('-') else {
+        return false;
+    };
+    hex(bucket, 2) && hex(digest, 64) && digest.starts_with(bucket) && matches!(suffix, "a" | "d")
+}
+
 fn profile_tree(path: &Path) -> Result<TreeProfile> {
+    profile_tree_checked(path, false)
+}
+
+fn profile_tree_checked(path: &Path, custom_go: bool) -> Result<TreeProfile> {
     let root = fs::symlink_metadata(path)?;
     #[cfg(target_os = "linux")]
     let (device, inode) = (root.dev(), root.ino());
@@ -1091,6 +1171,9 @@ fn profile_tree(path: &Path) -> Result<TreeProfile> {
             )
         }
         let metadata = fs::symlink_metadata(entry_path)?;
+        if custom_go && !go_cache_entry(entry_path.strip_prefix(path)?, &metadata) {
+            bail!("unexpected entry in custom Go build cache")
+        }
         #[cfg(target_os = "linux")]
         if metadata.dev() != device {
             bail!("candidate crosses a filesystem at {}", entry_path.display())
@@ -2542,10 +2625,113 @@ mod tests {
         assert_eq!(names.len(), CleanupKind::ALL.len());
         for (kind, name) in CleanupKind::ALL.iter().zip(names.iter()) {
             assert_eq!(kind.as_str(), *name);
+            assert_eq!(serde_json::to_value(kind).unwrap(), *name);
+            assert_eq!(
+                serde_json::from_value::<CleanupKind>(serde_json::json!(name)).unwrap(),
+                *kind
+            );
         }
         assert!(names.contains(&"tool_cache"));
         assert!(names.contains(&"javascript_cache"));
         assert!(names.contains(&"node_modules"));
+    }
+
+    #[test]
+    fn explicit_go_paths_are_bounded_and_default_to_empty() {
+        let mut config = GuardConfig::default();
+        assert!(config.cleanup.go_build_caches.is_empty());
+        for invalid in [
+            "relative/go-build",
+            "/tmp/unrelated",
+            "/tmp/data/../go-build",
+        ] {
+            config.cleanup.go_build_caches = vec![invalid.into()];
+            assert!(config.validate().is_err());
+        }
+        config.cleanup.go_build_caches = vec!["/tmp/owner/go-build".into()];
+        config.validate().unwrap();
+        let encoded = toml::to_string(&config).unwrap();
+        assert_eq!(toml::from_str::<GuardConfig>(&encoded).unwrap(), config);
+    }
+
+    #[test]
+    fn declared_go_cache_rechecks_foreign_entries_before_execution() {
+        let temp = tempdir().unwrap();
+        let cache = temp.path().join("go-build");
+        fs::create_dir_all(cache.join("ab")).unwrap();
+        fs::write(
+            cache.join("README"),
+            "This directory holds cached build artifacts from the Go build system.\n",
+        )
+        .unwrap();
+        let object = cache.join(format!("ab/{}-a", "ab".repeat(32)));
+        fs::write(&object, b"object").unwrap();
+        let sibling = temp.path().join("keep");
+        fs::write(&sibling, b"keep").unwrap();
+        let mut config = GuardConfig::default();
+        config.cleanup.go_build_caches.push(cache.clone());
+        let audit = AuditLog::at(temp.path().join("audit.jsonl"));
+        // A real Go build elsewhere must not determine whether the fixture
+        // can exercise revalidation. Seed only this synthetic plan.
+        let profile = profile_tree_checked(&cache, true).unwrap();
+        let plan = CleanupPlan {
+            created_at: Timestamp::now(),
+            pressure: DiskPressure::Healthy,
+            candidates: vec![CleanupCandidate {
+                path: cache.clone(),
+                kind: CleanupKind::GoCache,
+                repository: None,
+                minimum_age_hours: 0,
+                early_toolchain_reclaim: false,
+                estimated_bytes: profile.bytes,
+                newest_modified_at: Timestamp::try_from(profile.newest_modified).unwrap(),
+                device: profile.device,
+                inode: profile.inode,
+            }],
+            skips: vec![],
+        };
+        let dry = execute_cleanup(&config, &plan, CleanupMode::DryRun, &audit).unwrap();
+        assert_eq!(dry.deleted_logical_bytes, 0);
+        assert!(object.exists());
+        fs::write(cache.join("keep.rs"), b"keep").unwrap();
+        assert!(profile_tree_checked(&cache, true).is_err());
+        let report = execute_cleanup(&config, &plan, CleanupMode::Execute, &audit).unwrap();
+        assert_eq!(report.deleted_logical_bytes, 0);
+        assert!(cache.join("keep.rs").exists() && object.exists() && sibling.exists());
+    }
+
+    #[test]
+    fn legacy_javascript_kind_still_decodes() {
+        let kind: CleanupKind =
+            serde_json::from_value(serde_json::json!("java_script_cache")).unwrap();
+        assert_eq!(kind, CleanupKind::JavaScriptCache);
+    }
+
+    #[test]
+    fn custom_go_cache_requires_a_marker_and_only_known_entries() {
+        let temp = tempdir().unwrap();
+        let cache = temp.path().join("go-build");
+        fs::create_dir_all(cache.join("ab")).unwrap();
+        assert!(validate_go_cache_root(&cache).is_err());
+        fs::write(
+            cache.join("README"),
+            "This directory holds cached build artifacts from the Go build system.\n",
+        )
+        .unwrap();
+        validate_go_cache_root(&cache).unwrap();
+        let name = format!("ab/{}-d", "ab".repeat(32));
+        fs::write(cache.join(name), b"object").unwrap();
+        profile_tree_checked(&cache, true).unwrap();
+        let source = cache.join("ab/keep.rs");
+        fs::write(&source, b"keep").unwrap();
+        assert!(profile_tree_checked(&cache, true).is_err());
+        fs::remove_file(source).unwrap();
+        std::os::unix::fs::symlink(temp.path(), cache.join("ff")).unwrap();
+        assert!(profile_tree_checked(&cache, true).is_err());
+        fs::create_dir(temp.path().join(".git")).unwrap();
+        validate_go_cache_root(&cache).unwrap();
+        fs::write(temp.path().join(".git/HEAD"), "ref: refs/heads/main").unwrap();
+        assert!(validate_go_cache_root(&cache).is_err());
     }
 
     #[test]

@@ -4,6 +4,19 @@
 
 On WSL2, the free space shown inside Linux can differ from the space left on the Windows volume that stores the distribution. GuardWSL checks that backing volume. On native Linux it checks the filesystem containing the configured scan roots.
 
+## Start here
+
+| Task | Guide |
+| --- | --- |
+| Build or upgrade the CLI | [Installation and verification](Documentation/admin-guide/install-and-verify.rst) |
+| Investigate a full disk | [Operations and recovery](Documentation/admin-guide/operations.rst) |
+| Review moved workspaces and Go caches | [Configuration](Documentation/admin-guide/configuration.rst) |
+| Integrate structured results | [CLI JSON contract](Documentation/ABI/cli.rst) |
+| Understand deletion checks | [Architecture](Documentation/architecture/cleanup-cycle.rst) and [trust model](Documentation/security/trust-model.rst) |
+| Submit a change | [Contributor guide](Documentation/process/submitting-patches.rst) |
+
+[Full manual](Documentation/index.rst)
+
 ## Terminal walkthrough
 
 [Watch or download the 1080p video · 1 min 28 s](https://github.com/emersonbusson/guardwsl/releases/download/cli-demo-2026-12/guardwsl-1080p.mp4)
