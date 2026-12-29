@@ -1,0 +1,7 @@
+{
+  "path": "/home/example/.npm/_cacache",
+  "kind": "javascript_cache",
+  "outcome": "would_remove",
+  "logical_bytes": 4096,
+  "detail": "candidate revalidated during planning; no mutation performed"
+}

@@ -48,6 +48,16 @@ pub fn discover_repositories(roots: &[PathBuf]) -> Result<DiscoveryReport> {
                     continue;
                 }
             };
+            // Surface common workspace aliases without opening their targets.
+            if entry.depth() == 1 && entry.file_type().is_symlink() {
+                report.skipped.push(DiscoverySkip {
+                    path: entry.into_path(),
+                    reason:
+                        "symlink skipped; configure the canonical directory as a separate scan root"
+                            .to_owned(),
+                });
+                continue;
+            }
             if !entry.file_type().is_dir() {
                 continue;
             }
@@ -182,6 +192,23 @@ mod tests {
         std::fs::write(repo.join("node_modules/fake/.git/HEAD"), b"x").unwrap();
         let report = discover_repositories(&[root]).unwrap();
         assert_eq!(report.repositories, vec![Repository { root: repo }]);
+    }
+
+    #[test]
+    fn workspace_alias_is_reported_but_only_explicit_real_roots_are_scanned() {
+        let home = tempdir().unwrap();
+        let workspace = home.path().join("workspace");
+        let repo = home.path().join("outside");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main").unwrap();
+        let alias = workspace.join("alias");
+        std::os::unix::fs::symlink(&repo, &alias).unwrap();
+        let report = discover_repositories(std::slice::from_ref(&workspace)).unwrap();
+        assert!(report.repositories.is_empty());
+        assert_eq!(report.skipped[0].path, alias);
+        let explicit = discover_repositories(&[workspace, repo.clone()]).unwrap();
+        assert_eq!(explicit.repositories, vec![Repository { root: repo }]);
     }
 
     #[test]

@@ -150,6 +150,8 @@ impl DiskConfig {
 pub struct CleanupConfig {
     pub enabled: bool,
     pub scan_roots: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub go_build_caches: Vec<PathBuf>,
     pub protected_paths: Vec<PathBuf>,
     pub cache_min_age_hours: u64,
     pub build_min_age_hours: u64,
@@ -164,6 +166,7 @@ impl Default for CleanupConfig {
         Self {
             enabled: true,
             scan_roots: Vec::new(),
+            go_build_caches: Vec::new(),
             protected_paths: Vec::new(),
             cache_min_age_hours: 7 * 24,
             build_min_age_hours: 7 * 24,
@@ -182,6 +185,20 @@ impl CleanupConfig {
         }
         if self.scan_roots.len() > 32 || self.protected_paths.len() > 256 {
             bail!("too many scan roots or protected paths")
+        }
+        if self.go_build_caches.len() > 32 {
+            bail!("too many Go build caches")
+        }
+        for (index, cache) in self.go_build_caches.iter().enumerate() {
+            if !cache.is_absolute()
+                || !cache.ends_with("go-build")
+                || cache
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir))
+                || self.go_build_caches[..index].contains(cache)
+            {
+                bail!("expected distinct absolute paths ending in go-build")
+            }
         }
         for root in &self.scan_roots {
             if !root.is_absolute() {

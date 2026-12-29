@@ -190,6 +190,8 @@ fn status(args: OutputArgs) -> Result<i32> {
         "cleanup_policy": {
             "enabled": config.cleanup.enabled,
             "scan_roots": config.cleanup.scan_roots,
+            "go_build_caches": config.cleanup.go_build_caches,
+            "follow_links": false,
             "cache_min_age_hours": config.cleanup.cache_min_age_hours,
             "build_min_age_hours": config.cleanup.build_min_age_hours,
             "node_modules_min_age_hours": config.cleanup.node_modules_min_age_hours,
@@ -893,7 +895,7 @@ struct MonitorStatus {
     pid: u32,
     started_at: Timestamp,
     last_cycle_at: Timestamp,
-    next_maintenance_at: Timestamp,
+    next_maintenance_at: Option<Timestamp>,
     last_cleanup_at: Option<Timestamp>,
     last_pressure: Option<DiskPressure>,
     last_error: Option<String>,
@@ -962,6 +964,7 @@ fn monitor(args: MonitorArgs) -> Result<i32> {
                 false
             }
         };
+        let mut reclaim = None;
         let host = config_ready.then(|| probe_host(&config));
         match host.as_ref() {
             Some(Ok(snapshot)) => {
@@ -976,6 +979,7 @@ fn monitor(args: MonitorArgs) -> Result<i32> {
                 }
                 let need_space =
                     current != DiskPressure::Healthy || below_target(&config, snapshot);
+                reclaim = need_space.then_some(current);
                 let pressure_due = pressure_cleanup_due(need_space, last_pressure_cleanup, current);
                 let scheduled_due = !need_space && Instant::now() >= next_maintenance;
                 if config.cleanup.enabled
@@ -1026,14 +1030,20 @@ fn monitor(args: MonitorArgs) -> Result<i32> {
                                         })
                                         .or_else(|| cycle.trim_error.clone());
                                     last_error = cleanup_error.clone();
-                                    let still_short = fresh_pressure != DiskPressure::Healthy
-                                        || below_target(&config, &fresh_snapshot);
-                                    if still_short {
-                                        last_pressure_cleanup = Some(Instant::now());
-                                    } else {
-                                        last_pressure_cleanup = None;
-                                        next_maintenance = Instant::now() + maintenance_interval;
-                                    }
+                                    let free = cycle
+                                        .host_free_after_bytes
+                                        .unwrap_or(fresh_snapshot.volume_free_bytes);
+                                    let target = config
+                                        .disk
+                                        .effective_thresholds(fresh_snapshot.volume_total_bytes)
+                                        .target_free_bytes;
+                                    pressure = Some(after_pressure);
+                                    reclaim = (after_pressure != DiskPressure::Healthy
+                                        || free < target)
+                                        .then_some(after_pressure);
+                                    let finished = Instant::now();
+                                    last_pressure_cleanup = reclaim.map(|_| finished);
+                                    next_maintenance = finished + maintenance_interval;
                                 }
                                 Ok(cycle) => {
                                     last_error = Some(format!(
@@ -1084,7 +1094,17 @@ fn monitor(args: MonitorArgs) -> Result<i32> {
             }
             None => {}
         }
-        let until_maintenance = next_maintenance.saturating_duration_since(Instant::now());
+        if pressure.is_none() {
+            reclaim = Some(DiskPressure::Pressure);
+        }
+        let poll = Duration::from_secs(config.monitor.interval_seconds);
+        let until_maintenance = maintenance_delay(
+            Instant::now(),
+            next_maintenance,
+            poll,
+            reclaim,
+            last_pressure_cleanup,
+        );
         let latest_cycle = read_cleanup_cycle();
         let advise_compaction = compaction_advised(
             host.as_ref().and_then(|result| result.as_ref().ok()),
@@ -1102,7 +1122,11 @@ fn monitor(args: MonitorArgs) -> Result<i32> {
             pid: std::process::id(),
             started_at,
             last_cycle_at: Timestamp::now(),
-            next_maintenance_at: Timestamp::now().checked_add(until_maintenance)?,
+            next_maintenance_at: if config_ready && config.cleanup.enabled {
+                Some(Timestamp::now().checked_add(until_maintenance)?)
+            } else {
+                None
+            },
             last_cleanup_at,
             last_pressure: pressure,
             no_safe_reclaim: no_safe_reclaim && pressure.is_some() && last_error.is_none(),
@@ -1195,6 +1219,47 @@ fn pressure_cleanup_cooldown(pressure: DiskPressure) -> Duration {
         DiskPressure::Critical => 60,
         DiskPressure::Emergency => 30,
     })
+}
+
+// Report the first poll at or after the active deadline. A missed deadline
+// (for example, a busy maintenance lock) will be retried on the next poll.
+fn maintenance_delay(
+    now: Instant,
+    routine: Instant,
+    poll: Duration,
+    reclaim: Option<DiskPressure>,
+    last: Option<Instant>,
+) -> Duration {
+    let deadline = match reclaim {
+        Some(level) => last.map_or(now, |at| at + pressure_cleanup_cooldown(level)),
+        None => routine,
+    };
+    let ticks = deadline
+        .saturating_duration_since(now)
+        .as_nanos()
+        .div_ceil(poll.as_nanos());
+    poll * u32::try_from(ticks.max(1)).unwrap_or(u32::MAX)
+}
+
+#[test]
+fn maintenance_times_follow_the_active_schedule() {
+    let now = Instant::now();
+    let secs = Duration::from_secs;
+    let expired = now - secs(1);
+    let wait = |level, last| maintenance_delay(now, expired, secs(30), Some(level), last);
+    assert_eq!(wait(DiskPressure::Pressure, Some(now)), secs(120));
+    assert_eq!(wait(DiskPressure::Critical, Some(now)), secs(60));
+    assert_eq!(wait(DiskPressure::Emergency, Some(now)), secs(30));
+    assert_eq!(wait(DiskPressure::Healthy, Some(now)), secs(900));
+    assert_eq!(wait(DiskPressure::Pressure, None), secs(30));
+    assert_eq!(
+        maintenance_delay(now, now + secs(95), secs(30), None, None),
+        secs(120)
+    );
+    assert_eq!(
+        maintenance_delay(now, expired, secs(30), None, None),
+        secs(30)
+    );
 }
 
 fn pressure_cleanup_due(need_space: bool, last: Option<Instant>, pressure: DiskPressure) -> bool {
